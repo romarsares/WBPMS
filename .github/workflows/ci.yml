@@ -1,0 +1,63 @@
+name: WBPMS CI — triage, lint, deploy
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: wbpms-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Triage, composer validate & PHP lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Commit triage summary
+        run: |
+          {
+            echo "### Commit triage — ${GITHUB_SHA:0:7}"
+            echo '```'
+            git show --stat --oneline "$GITHUB_SHA" | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install PHP CLI
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq php-cli php-mbstring php-xml php-curl >/dev/null
+
+      - name: PHP syntax lint
+        run: |
+          mapfile -t files < <(find app public config routes database -name '*.php' 2>/dev/null)
+          if [ ${#files[@]} -eq 0 ]; then echo "no PHP sources"; exit 0; fi
+          for f in "${files[@]}"; do php -l "$f"; done
+
+      - name: Composer manifest check
+        run: |
+          curl -sS https://composer.github.io/installer.sig | awk '{ print "environment variable COMPOSER_SIGNATURE="$1 }' >/dev/null || true
+          php -r "copy('https://getcomposer.org/installer','composer-setup.php');"
+          php composer-setup.php --install-dir=/usr/local/bin --filename=composer >/dev/null
+          php -r "unlink('composer-setup.php');"
+          composer validate --no-check-publish --no-check-all || echo "composer findings reported (non-gating)"
+
+  deploy:
+    name: Deploy validated revision to core-server
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, wbpms-deploy]
+    concurrency:
+      group: wbpms-production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Deploy on the Docker host
+        run: /home/core/.local/bin/wbpms-deploy
+      - name: Summary
+        run: echo "WBPMS deployed revision ${GITHUB_SHA:0:7} at $(date -u)" >> "$GITHUB_STEP_SUMMARY"
